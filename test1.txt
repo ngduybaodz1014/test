@@ -8,19 +8,23 @@ local CoreGui = game:GetService("CoreGui")
 local LocalPlayer = Players.LocalPlayer
 local genv = (getgenv and getgenv()) or _G
 
-if genv.__I_MISS_HER_DUNGEON_CLEAN then
-	return
-end
+-- Allow clean re-runs after GitHub edits
 genv.__I_MISS_HER_DUNGEON_CLEAN = true
+
+local DIFFICULTIES = { "Normal", "Hard", "Challenge" }
+local WEAPON_TYPES = { "Sword", "Melee", "Blox Fruit", "Gun" }
 
 genv.DungeonConfig = genv.DungeonConfig or {
 	Enabled = true,
+	AutoJoinDungeon = true,
+	AutoSelectDifficulty = false,
 	WeaponType = "Sword", -- "Sword", "Melee", "Blox Fruit", "Gun"
-	Difficulty = "Challenge", -- "Normal", "Hard", "Challenge"
+	Difficulty = "Normal", -- "Normal", "Hard", "Challenge"
 	MaxRoom = 31,
 	TweenSpeed = 280,
 	ScanRange = 900,
 	HoverHeight = 14,
+	HoverDeadzone = 2.5,
 	AutoBuso = true,
 	AutoHakiAbility = true,
 	AutoSkipReturn = true,
@@ -46,9 +50,16 @@ local State = {
 	Target = "None",
 	AliveMobs = 0,
 	ActiveTween = nil,
+	LockedAnchorPos = nil,
+	LockedMob = nil,
 	LastReturnFire = 0,
 	LastPadStart = 0,
+	LastDifficultySent = nil,
+	LastDifficultyTime = 0,
+	LastDifficultyPad = nil,
 	LastAttack = 0,
+	PadIndex = 1,
+	CachedCharParts = {},
 }
 
 local function getCharacterParts()
@@ -60,10 +71,19 @@ local function getCharacterParts()
 	return char, hum, hrp
 end
 
+local function refreshCharPartsCache(char)
+	State.CachedCharParts = {}
+	if not char then return end
+	for _, part in ipairs(char:GetDescendants()) do
+		if part:IsA("BasePart") then
+			table.insert(State.CachedCharParts, part)
+		end
+	end
+end
+
 local function isShadowMob(name)
 	if not name then return false end
-	local lower = string.lower(name)
-	return string.find(lower, "shadow", 1, true) ~= nil
+	return string.find(string.lower(name), "shadow", 1, true) ~= nil
 end
 
 local function getRemotes()
@@ -74,6 +94,42 @@ local function getRemotes()
 	local dungeonShared = ReplicatedStorage:FindFirstChild("DungeonShared")
 	local returnToHub = dungeonShared and dungeonShared:FindFirstChild("ReturnToHub")
 	return regAttack, regHit, returnToHub
+end
+
+local function ensureHoverStabilizer(hrp)
+	local bv = hrp:FindFirstChild("i_miss_her_HoverBV")
+	if not bv then
+		bv = Instance.new("BodyVelocity")
+		bv.Name = "i_miss_her_HoverBV"
+		bv.MaxForce = Vector3.new(1e5, 1e5, 1e5)
+		bv.P = 1250
+		bv.Velocity = Vector3.zero
+		bv.Parent = hrp
+	end
+	return bv
+end
+
+local function clearHoverStabilizer()
+	local char = LocalPlayer.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	local bv = hrp and hrp:FindFirstChild("i_miss_her_HoverBV")
+	if bv then bv:Destroy() end
+	if State.ActiveTween then
+		pcall(function() State.ActiveTween:Cancel() end)
+		State.ActiveTween = nil
+	end
+	State.LockedAnchorPos = nil
+end
+
+-- Reset stabilizer and cache on respawn
+LocalPlayer.CharacterAdded:Connect(function(char)
+	clearHoverStabilizer()
+	State.LockedMob = nil
+	task.wait(0.2)
+	refreshCharPartsCache(char)
+end)
+if LocalPlayer.Character then
+	refreshCharPartsCache(LocalPlayer.Character)
 end
 
 local function equipWeapon(weaponType)
@@ -99,29 +155,54 @@ local function equipWeapon(weaponType)
 	return equipped
 end
 
-local function flyTo(targetPos, speed)
+local function moveSteadyTo(targetPos, speed, deadzone)
 	local _, _, hrp = getCharacterParts()
 	if not hrp then return end
 
-	local dist = (hrp.Position - targetPos).Magnitude
-	if dist <= 3.5 then
+	local bv = ensureHoverStabilizer(hrp)
+	local dist = (targetPos - hrp.Position).Magnitude
+	local dz = deadzone or genv.DungeonConfig.HoverDeadzone or 2.5
+
+	if dist <= dz then
 		if State.ActiveTween then
 			pcall(function() State.ActiveTween:Cancel() end)
 			State.ActiveTween = nil
 		end
+		State.LockedAnchorPos = nil
+		hrp.AssemblyLinearVelocity = Vector3.zero
+		bv.Velocity = Vector3.zero
 		hrp.CFrame = CFrame.new(targetPos)
 		return
 	end
 
-	if State.ActiveTween then
-		pcall(function() State.ActiveTween:Cancel() end)
-		State.ActiveTween = nil
+	bv.Velocity = Vector3.zero
+	hrp.AssemblyLinearVelocity = Vector3.zero
+
+	local needsNewTween = true
+	if State.ActiveTween and State.ActiveTween.PlaybackState == Enum.PlaybackState.Playing and State.LockedAnchorPos then
+		if (State.LockedAnchorPos - targetPos).Magnitude < 3.0 then
+			needsNewTween = false
+		end
 	end
 
-	local duration = math.max(0.05, dist / math.max(60, speed or 280))
-	local info = TweenInfo.new(duration, Enum.EasingStyle.Linear, Enum.EasingDirection.Out)
-	State.ActiveTween = TweenService:Create(hrp, info, { CFrame = CFrame.new(targetPos) })
-	State.ActiveTween:Play()
+	if needsNewTween then
+		if State.ActiveTween then
+			pcall(function() State.ActiveTween:Cancel() end)
+			State.ActiveTween = nil
+		end
+		State.LockedAnchorPos = targetPos
+		local duration = math.clamp(dist / math.max(60, speed or 280), 0.06, 2.5)
+		local info = TweenInfo.new(duration, Enum.EasingStyle.Linear, Enum.EasingDirection.Out)
+		local tween = TweenService:Create(hrp, info, { CFrame = CFrame.new(targetPos) })
+		State.ActiveTween = tween
+		tween.Completed:Connect(function()
+			if State.ActiveTween == tween then
+				State.ActiveTween = nil
+				State.LockedAnchorPos = nil
+			end
+		end)
+		tween:Play()
+	end
 end
 
 local function detectLocationAndRoom()
@@ -179,23 +260,34 @@ local function detectLocationAndRoom()
 	return "NormalSea"
 end
 
+local function getMobAnchor(mob)
+	local root = mob:FindFirstChild("HumanoidRootPart") or mob.PrimaryPart
+	local hum = mob:FindFirstChildOfClass("Humanoid")
+	if not root or not hum or hum.Health <= 0 then return nil end
+	return root, hum
+end
+
 local function findNearestMob(hrp, range)
 	local enemies = workspace:FindFirstChild("Enemies")
 	if not enemies then return nil, 0 end
 
 	local cfg = genv.DungeonConfig
+	local scanRange = range or 900
 	local closest = nil
-	local closestDist = range or 900
+	local closestDist = scanRange
 	local alive = 0
+	local lockedValid = false
 
 	for _, mob in ipairs(enemies:GetChildren()) do
 		if mob:IsA("Model") and not cfg.IgnoredMobs[mob.Name] and not isShadowMob(mob.Name) then
-			local root = mob:FindFirstChild("HumanoidRootPart") or mob.PrimaryPart
-			local hum = mob:FindFirstChildOfClass("Humanoid")
-			if root and hum and hum.Health > 0 then
+			local root = getMobAnchor(mob)
+			if root then
 				local d = (root.Position - hrp.Position).Magnitude
-				if d <= (range or 900) then
+				if d <= scanRange then
 					alive += 1
+					if mob == State.LockedMob then
+						lockedValid = true
+					end
 					if d < closestDist then
 						closestDist = d
 						closest = mob
@@ -205,6 +297,12 @@ local function findNearestMob(hrp, range)
 		end
 	end
 
+	if lockedValid then
+		return State.LockedMob, alive
+	end
+
+	State.LockedMob = closest
+	State.LockedAnchorPos = nil
 	return closest, alive
 end
 
@@ -233,7 +331,7 @@ end
 
 local function attackNearbyMobs(hrp, regAttack, regHit)
 	local now = tick()
-	if now - State.LastAttack < 0.14 then return end
+	if now - State.LastAttack < 0.16 then return end
 	State.LastAttack = now
 
 	local enemies = workspace:FindFirstChild("Enemies")
@@ -246,9 +344,8 @@ local function attackNearbyMobs(hrp, regAttack, regHit)
 
 	for _, mob in ipairs(enemies:GetChildren()) do
 		if mob:IsA("Model") and not cfg.IgnoredMobs[mob.Name] and not isShadowMob(mob.Name) then
-			local root = mob:FindFirstChild("HumanoidRootPart") or mob.PrimaryPart
-			local hum = mob:FindFirstChildOfClass("Humanoid")
-			if root and hum and hum.Health > 0 then
+			local root = getMobAnchor(mob)
+			if root then
 				local d = (root.Position - hrp.Position).Magnitude
 				if d <= 140 then
 					local part = mob:FindFirstChild("Head") or root
@@ -264,33 +361,62 @@ local function attackNearbyMobs(hrp, regAttack, regHit)
 
 	if #hits > 0 and primaryHead then
 		pcall(function()
+			local char = LocalPlayer.Character
+			local tool = char and char:FindFirstChildOfClass("Tool")
+			if tool then tool:Activate() end
 			if regAttack then regAttack:FireServer(0.1) end
 			if regHit then regHit:FireServer(primaryHead, hits, {}, "clean") end
 		end)
 	end
 end
 
+local function pickAvailablePad(pads, cfg)
+	if not pads then return cfg.HubPads[1], nil end
+	for offset = 0, #cfg.HubPads - 1 do
+		local idx = ((State.PadIndex - 1 + offset) % #cfg.HubPads) + 1
+		local entry = cfg.HubPads[idx]
+		local pad = pads:FindFirstChild(entry.padName)
+		local occupied = pad and (pad:GetAttribute("Occupied") or pad:GetAttribute("InUse") or pad:GetAttribute("Locked"))
+		if not occupied then
+			State.PadIndex = idx
+			return entry, pad
+		end
+	end
+	return cfg.HubPads[1], pads:FindFirstChild(cfg.HubPads[1].padName)
+end
+
 local function handleHub()
 	local cfg = genv.DungeonConfig
+	if not cfg.AutoJoinDungeon then
+		State.Status = "Hub (Auto-Join OFF)"
+		clearHoverStabilizer()
+		return
+	end
+
 	local _, _, hrp = getCharacterParts()
 	if not hrp then return end
 
 	local map = workspace:FindFirstChild("Map")
 	local simHub = map and map:FindFirstChild("Simulation Hub")
 	local pads = simHub and simHub:FindFirstChild("Pads")
-	local chosen = cfg.HubPads[2] or cfg.HubPads[1]
+	local chosen, pad = pickAvailablePad(pads, cfg)
 	if not chosen then return end
 
-	State.Status = "Hub -> " .. chosen.name
-	flyTo(chosen.pos, cfg.TweenSpeed)
+	State.Status = string.format("Auto-Join -> %s [%s]", chosen.name, cfg.Difficulty)
+	moveSteadyTo(chosen.pos, cfg.TweenSpeed, 4)
 
-	local pad = pads and pads:FindFirstChild(chosen.padName)
 	local changed = pad and pad:FindFirstChild("DungeonSettingsChanged")
-	if changed and (hrp.Position - chosen.pos).Magnitude <= 20 then
-		if pad:GetAttribute("Difficulty") ~= cfg.Difficulty then
+	if changed and (hrp.Position - chosen.pos).Magnitude <= 22 then
+		local now = tick()
+		if cfg.AutoSelectDifficulty and (State.LastDifficultySent ~= cfg.Difficulty or State.LastDifficultyPad ~= chosen.padName) then
+			State.LastDifficultySent = cfg.Difficulty
+			State.LastDifficultyPad = chosen.padName
+			State.LastDifficultyTime = now
 			pcall(function() changed:FireServer("Difficulty", cfg.Difficulty) end)
-		elseif tick() - State.LastPadStart > 4 then
-			State.LastPadStart = tick()
+			return
+		end
+		if (now - State.LastDifficultyTime) > 0.5 and (now - State.LastPadStart) > 4.5 then
+			State.LastPadStart = now
 			pcall(function() changed:FireServer("Start") end)
 		end
 	end
@@ -330,30 +456,46 @@ local function handleDungeon()
 	State.AliveMobs = alive
 
 	if mob then
-		local root = mob:FindFirstChild("HumanoidRootPart") or mob.PrimaryPart
+		local root = getMobAnchor(mob)
 		if root then
 			State.Target = mob.Name
 			State.Status = string.format("Floor %d%s (%d mobs)", State.Room, State.IsBoss and " [BOSS]" or "", alive)
 			local hover = cfg.WeaponType == "Blox Fruit" and 6 or cfg.HoverHeight
-			flyTo(root.Position + Vector3.new(0, hover, 0), cfg.TweenSpeed)
+			local anchor = Vector3.new(root.Position.X, root.Position.Y + hover, root.Position.Z)
+			moveSteadyTo(anchor, cfg.TweenSpeed, cfg.HoverDeadzone)
 			attackNearbyMobs(hrp, regAttack, regHit)
 			return
 		end
 	end
 
 	State.Target = "None"
+	State.LockedMob = nil
+	State.LockedAnchorPos = nil
 	local exitRoot = findNearestExit(hrp)
 	if exitRoot then
 		State.Status = string.format("Floor %d clear -> Exit", State.Room)
-		flyTo(exitRoot.Position + Vector3.new(0, 3, 0), cfg.TweenSpeed)
+		moveSteadyTo(exitRoot.Position + Vector3.new(0, 3, 0), cfg.TweenSpeed, 4)
 	else
 		State.Status = string.format("Floor %d -> Waiting mobs", State.Room)
 	end
 end
 
--- Minimal UI
+-- Unified GUI cleanup across gethui, CoreGui, and PlayerGui
+local GUI_NAME = "i_miss_her_Dungeon_CleanUI"
+local function destroyExistingGui(parent)
+	if not parent then return end
+	local old = parent:FindFirstChild(GUI_NAME)
+	if old then old:Destroy() end
+end
+
+pcall(function()
+	if typeof(gethui) == "function" then destroyExistingGui(gethui()) end
+end)
+pcall(function() destroyExistingGui(CoreGui) end)
+pcall(function() destroyExistingGui(LocalPlayer:FindFirstChild("PlayerGui")) end)
+
 local gui = Instance.new("ScreenGui")
-gui.Name = "i_miss_her_Dungeon_CleanUI"
+gui.Name = GUI_NAME
 gui.ResetOnSpawn = false
 pcall(function()
 	gui.Parent = (typeof(gethui) == "function" and gethui()) or CoreGui
@@ -363,7 +505,7 @@ if not gui.Parent then
 end
 
 local panel = Instance.new("Frame")
-panel.Size = UDim2.fromOffset(290, 112)
+panel.Size = UDim2.fromOffset(300, 188)
 panel.Position = UDim2.fromOffset(20, 110)
 panel.BackgroundColor3 = Color3.fromRGB(16, 16, 20)
 panel.BorderSizePixel = 0
@@ -394,9 +536,39 @@ infoLabel.TextColor3 = Color3.fromRGB(195, 200, 210)
 infoLabel.Text = "Status: Booting..."
 infoLabel.Parent = panel
 
+local modeBtn = Instance.new("TextButton")
+modeBtn.Size = UDim2.new(0.5, -12, 0, 30)
+modeBtn.Position = UDim2.fromOffset(8, 74)
+modeBtn.BackgroundColor3 = Color3.fromRGB(62, 54, 88)
+modeBtn.Font = Enum.Font.GothamBold
+modeBtn.TextSize = 11
+modeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+modeBtn.Text = "Mode: " .. genv.DungeonConfig.Difficulty
+modeBtn.Parent = panel
+
+local joinBtn = Instance.new("TextButton")
+joinBtn.Size = UDim2.new(0.5, -12, 0, 30)
+joinBtn.Position = UDim2.new(0.5, 4, 0, 74)
+joinBtn.BackgroundColor3 = Color3.fromRGB(42, 74, 62)
+joinBtn.Font = Enum.Font.GothamBold
+joinBtn.TextSize = 11
+joinBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+joinBtn.Text = "Auto-Join: " .. (genv.DungeonConfig.AutoJoinDungeon and "ON" or "OFF")
+joinBtn.Parent = panel
+
+local weaponBtn = Instance.new("TextButton")
+weaponBtn.Size = UDim2.new(1, -16, 0, 28)
+weaponBtn.Position = UDim2.fromOffset(8, 112)
+weaponBtn.BackgroundColor3 = Color3.fromRGB(72, 54, 42)
+weaponBtn.Font = Enum.Font.GothamBold
+weaponBtn.TextSize = 11
+weaponBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+weaponBtn.Text = "Weapon: " .. genv.DungeonConfig.WeaponType
+weaponBtn.Parent = panel
+
 local toggleBtn = Instance.new("TextButton")
 toggleBtn.Size = UDim2.new(1, -16, 0, 28)
-toggleBtn.Position = UDim2.fromOffset(8, 74)
+toggleBtn.Position = UDim2.fromOffset(8, 148)
 toggleBtn.BackgroundColor3 = Color3.fromRGB(48, 52, 66)
 toggleBtn.Font = Enum.Font.GothamBold
 toggleBtn.TextSize = 12
@@ -404,18 +576,57 @@ toggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
 toggleBtn.Text = "Auto Farm: ON"
 toggleBtn.Parent = panel
 
+modeBtn.MouseButton1Click:Connect(function()
+	local current = genv.DungeonConfig.Difficulty
+	local nextIdx = 1
+	for i, name in ipairs(DIFFICULTIES) do
+		if name == current then
+			nextIdx = (i % #DIFFICULTIES) + 1
+			break
+		end
+	end
+	genv.DungeonConfig.Difficulty = DIFFICULTIES[nextIdx]
+	genv.DungeonConfig.AutoSelectDifficulty = true
+	State.LastDifficultySent = nil
+	State.LastDifficultyPad = nil
+	modeBtn.Text = "Mode: " .. genv.DungeonConfig.Difficulty
+end)
+
+joinBtn.MouseButton1Click:Connect(function()
+	genv.DungeonConfig.AutoJoinDungeon = not genv.DungeonConfig.AutoJoinDungeon
+	joinBtn.Text = "Auto-Join: " .. (genv.DungeonConfig.AutoJoinDungeon and "ON" or "OFF")
+end)
+
+weaponBtn.MouseButton1Click:Connect(function()
+	local current = genv.DungeonConfig.WeaponType
+	local nextIdx = 1
+	for i, name in ipairs(WEAPON_TYPES) do
+		if name == current then
+			nextIdx = (i % #WEAPON_TYPES) + 1
+			break
+		end
+	end
+	genv.DungeonConfig.WeaponType = WEAPON_TYPES[nextIdx]
+	State.LockedAnchorPos = nil
+	weaponBtn.Text = "Weapon: " .. genv.DungeonConfig.WeaponType
+	equipWeapon(genv.DungeonConfig.WeaponType)
+end)
+
 toggleBtn.MouseButton1Click:Connect(function()
 	genv.DungeonConfig.Enabled = not genv.DungeonConfig.Enabled
 	toggleBtn.Text = "Auto Farm: " .. (genv.DungeonConfig.Enabled and "ON" or "OFF")
+	if not genv.DungeonConfig.Enabled then
+		clearHoverStabilizer()
+	end
 end)
 
--- No-clip while active
+-- Cached no-clip while alive & enabled
 RunService.Stepped:Connect(function()
 	if not genv.DungeonConfig.Enabled then return end
-	local char = LocalPlayer.Character
-	if not char then return end
-	for _, part in ipairs(char:GetDescendants()) do
-		if part:IsA("BasePart") and part.CanCollide then
+	local _, hum = getCharacterParts()
+	if not hum then return end
+	for _, part in ipairs(State.CachedCharParts) do
+		if part.Parent and part.CanCollide then
 			part.CanCollide = false
 		end
 	end
@@ -447,6 +658,7 @@ task.spawn(function()
 			end)
 			if not ok then
 				State.Status = "Err: " .. tostring(err)
+				warn("[i_miss_her_Dungeon]", err)
 			end
 		else
 			State.Status = "Paused"
